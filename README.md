@@ -1,22 +1,25 @@
 # steyner-mcp
 
-Servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io) construido con **NestJS 12 + TypeScript (ESM)** que conecta clientes de IA (Claude, ChatGPT, MCP Inspector, etc.) con un backend de logs técnicos. Expone **tools**, **resources** y **prompts** por HTTP (Streamable HTTP, modo stateless).
+Servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io) construido con **NestJS 12 + TypeScript (ESM)** que conecta clientes de IA (Claude, ChatGPT, MCP Inspector, `mcp-remote`...) con un backend de logs técnicos. Expone **tools**, **resources** y **prompts** por HTTP (Streamable HTTP, modo stateless).
 
-> **Estado:** en desarrollo. La autenticación actual es una API key estática (temporal). El objetivo es migrar a OAuth 2.1 con un authorization server (Keycloak) e identidad por usuario.
+> **Estado:** la entrada está protegida con **OAuth 2.1** (este servicio es el *resource server*; el *authorization server* vive en el backend) y las acciones se ejecutan **con la identidad de quien inició sesión** mediante intercambio de tokens (RFC 8693). Verificado con el flujo manual completo y con un conector OAuth real; no probado aún con ChatGPT. La cuenta de servicio sigue existiendo como respaldo. Ver la [hoja de ruta](#hoja-de-ruta).
 
 ---
 
 ## Qué hace
 
-El MCP actúa como puente entre el modelo y el backend de logs (`https://steyner-log-app.onrender.com/`). Para autenticarse en el backend usa una **cuenta de servicio** dedicada: hace login con correo y contraseña, guarda el JWT en memoria (dura 4 h), lo renueva antes de que caduque y reintenta una vez si recibe un 401.
+El MCP actúa como puente entre el modelo y el backend de logs.
+
+- **Hacia el cliente (entrada):** valida el *access token* OAuth de cada petición (firma, emisor, audiencia, caducidad y scope) y publica los metadatos para que los clientes descubran dónde iniciar sesión.
+- **Hacia el backend (salida):** cambia el token del usuario por otro de vida corta emitido *para el backend* y llama a la API con la identidad de esa persona. Si el intercambio no está configurado, usa una **cuenta de servicio** (login con correo y contraseña, JWT en memoria de 4 h).
 
 ### Tools
 
 | Tool | Descripción |
 |---|---|
-| `listar_logs` | Lista los logs vigentes con paginación (`limite`, `desde`, `sort`, `order`). Devuelve `total` y `logs`. |
-| `crear_log` | Crea un log. Campos obligatorios: `titulo`, `tipo`, `detalleTipo`, `descripcion`, `solucion`. Opcional: `codigoClave`. El título es único y el backend lo guarda en MAYÚSCULAS. |
-| `actualizar_log` | Actualiza campos de un log por `id` (24 caracteres hexadecimales). Envía solo los campos que cambian. |
+| `listar_logs` | Lista los logs vigentes con paginación (`limite`, `desde`, `sort`, `order`). `sort` admite `titulo`, `tipo`, `detalleTipo` y `_id` (con `order: "desc"`, los más recientes primero). Devuelve `total` y `logs`. |
+| `crear_log` | Crea un log. Obligatorios: `titulo`, `tipo`, `detalleTipo`, `descripcion`, `solucion`. Opcional: `codigoClave`. El título es único y el backend lo guarda en MAYÚSCULAS. |
+| `actualizar_log` | Actualiza un log por `id` (24 caracteres hexadecimales). **El backend no admite cambios parciales:** hay que enviar `titulo`, `tipo`, `detalleTipo`, `descripcion` y `solucion` en cada actualización. `codigoClave` es opcional (si se omite, se conserva). Para modificar un log, primero se leen sus valores con `listar_logs` y se reenvían todos. |
 
 ### Resources
 
@@ -33,25 +36,52 @@ El MCP actúa como puente entre el modelo y el backend de logs (`https://steyner
 ### Limitaciones conocidas del backend
 
 - No existe un endpoint para obtener un log por id, así que no hay tool `obtener_log`.
-- `vigencia` y `usuario` se ignoran al crear y actualizar: desde el MCP no se puede desactivar un log.
+- La ruta de actualización valida los campos obligatorios y responde `400` con `{ "errors": [...] }` si falta alguno. El MCP muestra esos mensajes.
+- `vigencia` y `usuario` se ignoran al crear y actualizar: desde el MCP no se puede desactivar un log ni cambiar su autor.
 - Al actualizar un id inexistente el backend responde `200` con `null`; el MCP lo traduce a un error claro.
 - Algunos errores llegan como `500` genérico (id inválido, título duplicado al actualizar).
+- `GET /api/logs` es público en el backend (no exige token). El MCP lo llama igualmente con token.
+- Si el backend está en el plan gratuito de Render, **se duerme tras ~15 minutos sin tráfico**. Con el backend dormido, las peticiones que salen desde otro servicio de Render (como este MCP) reciben un `429` y no lo despiertan, mientras que las de un navegador o de tu PC sí. Ver [Solución de problemas](#solución-de-problemas).
 
 ---
 
 ## Arquitectura
 
 ```
-Cliente MCP (Claude / ChatGPT / Inspector)
-        │  POST /mcp  (Authorization: Bearer <MCP_API_KEY>)
-        ▼
-  steyner-mcp (NestJS)
-        │  ApiKeyGuard → McpService → tools
-        │  BackendClient (login, caché de token, re-login en 401)
-        │  header x-token
-        ▼
-  Backend de logs (Express + MongoDB)
+Cliente MCP (Claude / ChatGPT / Inspector / mcp-remote)
+   │  1) Descubre y obtiene token (OAuth 2.1 + PKCE)
+   │     ──► Authorization server (en el BACKEND: /oauth/* y /.well-known/*)
+   │  2) POST /mcp   Authorization: Bearer <access token del usuario>
+   ▼
+steyner-mcp (NestJS)  ── resource server ──
+   │  OAuthGuard: firma ES256 (JWKS local), iss, aud, exp y scope "mcp"
+   │  McpService → tools
+   │  BackendClient.forRequest(auth)
+   │     ├─ con usuario + secreto de intercambio:
+   │     │    TokenExchangeService → POST /oauth/token (RFC 8693)
+   │     │    → token para el backend (5 min, solo /api/logs, con la identidad del usuario)
+   │     └─ sin usuario o sin secreto: cuenta de servicio (login + token de 4 h)
+   │  header x-token
+   ▼
+Backend de logs (Express + MongoDB)
 ```
+
+Tres piezas, tres responsabilidades:
+
+| Pieza | Dónde vive | Qué hace |
+|---|---|---|
+| **Resource server** | Este repositorio | Valida tokens, expone las tools y publica `/.well-known/oauth-protected-resource` |
+| **Authorization server** | El backend (otro repositorio) | Registro de clientes, login y consentimiento, emisión de tokens, refresh e intercambio |
+| **Backend de logs** | El backend | Acepta los tokens intercambiados solo en `/api/logs` |
+
+### Con qué identidad se llama al backend
+
+| Situación | Identidad |
+|---|---|
+| Usuario OAuth y `OAUTH_EXCHANGE_CLIENT_SECRET` definido | **El usuario** |
+| Usuario OAuth y sin secreto de intercambio | Cuenta de servicio |
+| Intercambio configurado pero falla | **Error** (no cae a la cuenta de servicio, para no atribuir acciones a otra persona) |
+| Entrada con clave estática (`MCP_ALLOW_API_KEY=true`) | Cuenta de servicio |
 
 ### Estructura del proyecto
 
@@ -64,18 +94,26 @@ steyner-mcp/
 └── src/
     ├── main.ts
     ├── app.module.ts
+    ├── auth/
+    │   ├── auth.config.ts                  # lee las variables OAuth en tiempo de ejecución
+    │   ├── auth-context.ts                 # AuthContext (compatible con AuthInfo del SDK)
+    │   ├── oauth.guard.ts                  # valida el JWT y responde 401/403 con WWW-Authenticate
+    │   └── oauth-metadata.controller.ts    # /.well-known/oauth-protected-resource (RFC 9728)
     ├── backend/
     │   ├── backend.module.ts
-    │   └── backend-client.service.ts   # login, caché del token, errores
+    │   ├── backend-client.service.ts       # forRequest(): usuario (intercambio) o cuenta de servicio
+    │   ├── backend-error.ts
+    │   └── token-exchange.service.ts       # intercambio de tokens con caché
     └── mcp/
         ├── mcp.module.ts
-        ├── mcp.controller.ts           # POST /mcp (GET/DELETE → 405)
-        ├── mcp.service.ts              # crea el McpServer y registra todo
-        ├── api-key.guard.ts            # protección temporal con API key
+        ├── mcp.controller.ts               # POST /mcp (GET/DELETE → 405)
+        ├── mcp.service.ts                  # crea el McpServer ligado a la identidad de la petición
         └── tools/
-            ├── results.ts              # ok(), errorResult(), fail()
-            └── logs.tools.ts           # listar, crear, actualizar
+            ├── results.ts                  # ok(), errorResult(), fail()
+            └── logs.tools.ts               # listar, crear, actualizar
 ```
+
+`mcp.module.ts` registra `McpController` y `OauthMetadataController` como controllers, y `McpService` y `OAuthGuard` como providers. El antiguo `api-key.guard.ts` ya no se usa y se puede borrar.
 
 ---
 
@@ -83,37 +121,61 @@ steyner-mcp/
 
 - **Node.js 20.19+ o 22.12+** (requisito de NestJS 12; se recomienda una versión LTS)
 - **pnpm**
-- Un usuario dedicado para el MCP en el backend (no reutilices una cuenta personal)
+- Un authorization server compatible (el del backend de este proyecto) con el intercambio de tokens habilitado
+- Una cuenta de servicio en el backend **solo si** usas el respaldo o la clave estática (no reutilices una cuenta personal)
 
 ---
 
 ## Configuración
 
-Copia `.env.example` a `.env` y completa los valores:
+Copia `.env.example` a `.env` y completa los valores. En Render, las mismas variables van en **Environment**.
+
+| Variable | Obligatoria | Descripción |
+|---|---|---|
+| `BACKEND_URL` | Sí | URL base del backend |
+| `BACKEND_LOGIN_PATH` | No (`/api/auth/login`) | Ruta de login de la cuenta de servicio |
+| `BACKEND_USER_EMAIL`, `BACKEND_USER_PASSWORD` | Solo para el respaldo | Cuenta de servicio |
+| `MCP_RESOURCE_URL` | Sí | URL pública **exacta** del endpoint MCP, p. ej. `https://<tu-mcp>.onrender.com/mcp`. Es el `aud` de los tokens y debe ser **idéntica** en el backend |
+| `OAUTH_ISSUER` | Sí | URL pública del authorization server, sin barra final. Debe ser `https` (solo se permite `http` en `localhost`) |
+| `OAUTH_JWKS_JSON` | Sí\* | Claves **públicas** de firma (no es un secreto), generadas con el script del backend. \*Alternativa: `OAUTH_JWKS_URI` |
+| `OAUTH_EXCHANGE_CLIENT_SECRET` | Para el intercambio | **Secreto**, mismo valor que en el backend, mínimo 32 caracteres |
+| `OAUTH_EXCHANGE_CLIENT_ID` | No (`mcp-resource-server`) | Idéntico al del backend si lo cambias |
+| `OAUTH_BACKEND_AUDIENCE` | No (`<issuer>/api`) | Idéntica a la del backend si la cambias |
+| `MCP_ALLOW_API_KEY` | No | `true` solo durante una transición: permite entrar con `MCP_API_KEY` |
+| `MCP_API_KEY` | Solo con `MCP_ALLOW_API_KEY` | Clave estática (la cuenta de servicio ejecuta las acciones) |
+| `PORT` | No | Render lo inyecta |
 
 ```env
-# URL base del backend y ruta de login
-BACKEND_URL=https://steyner-log-app.onrender.com/
+BACKEND_URL=https://<tu-backend>.onrender.com
 BACKEND_LOGIN_PATH=/api/auth/login
 
-# Credenciales del usuario dedicado del MCP en el backend
-BACKEND_USER_EMAIL=mcp@tudominio.com
-BACKEND_USER_PASSWORD=cambia-esto
+MCP_RESOURCE_URL=https://<tu-mcp>.onrender.com/mcp
+OAUTH_ISSUER=https://<tu-backend>.onrender.com
+OAUTH_JWKS_JSON={"keys":[...]}
 
-# Clave que deben enviar los clientes al MCP (Authorization: Bearer ...)
-MCP_API_KEY=cambia-esto
+OAUTH_EXCHANGE_CLIENT_SECRET=
+# OAUTH_EXCHANGE_CLIENT_ID=mcp-resource-server
+# OAUTH_BACKEND_AUDIENCE=https://<tu-backend>.onrender.com/api
 
-# Opcional
-PORT=3000
+# Solo para el respaldo / transición
+BACKEND_USER_EMAIL=
+BACKEND_USER_PASSWORD=
+# MCP_ALLOW_API_KEY=true
+# MCP_API_KEY=
 ```
 
-Genera una `MCP_API_KEY` segura con:
+Genera el secreto de intercambio con:
 
 ```bash
 node -p "crypto.randomBytes(32).toString('hex')"
 ```
 
-> **Nunca subas `.env` al repositorio.** Debe estar en `.gitignore` junto con `node_modules` y `dist`.
+Notas importantes:
+
+- **El servicio no arranca si falta `MCP_RESOURCE_URL`, `OAUTH_ISSUER` o las claves** (`OAUTH_JWKS_JSON`/`OAUTH_JWKS_URI`). Es intencional: es mejor fallar al iniciar que dejar `/mcp` sin proteger. El log indica qué variable falta. Esto también aplica en local.
+- **El MCP nunca debe tener la clave privada de firma** (`OAUTH_PRIVATE_KEY`): solo la parte pública (`OAUTH_JWKS_JSON`). Esa clave es del authorization server.
+- **Nunca subas `.env` al repositorio.** Debe estar en `.gitignore` junto con `node_modules` y `dist`.
+- Si cambias la clave de firma en el backend, actualiza `OAUTH_JWKS_JSON` aquí; los tokens anteriores dejarán de valer y habrá que volver a conectar.
 
 ---
 
@@ -134,6 +196,8 @@ pnpm start:prod
 El servidor queda en `http://localhost:3000/mcp`.
 
 > Abrir `/mcp` en el navegador responde `405 Method not allowed`. Es lo esperado: el endpoint solo atiende `POST`.
+>
+> Contra el backend de producción, el flujo OAuth completo no funciona desde `localhost`, porque la audiencia del token es la URL pública del MCP. Para probar en local con el Inspector, usa `MCP_ALLOW_API_KEY=true` y una `MCP_API_KEY` (entra con la cuenta de servicio).
 
 ### Scripts
 
@@ -143,6 +207,31 @@ El servidor queda en `http://localhost:3000/mcp`.
 | `pnpm start` | Arranca con el CLI de Nest |
 | `pnpm start:dev` | Arranca en modo watch |
 | `pnpm start:prod` | Ejecuta `node dist/main.js` |
+
+---
+
+## Conectar un cliente
+
+**Claude (conector personalizado):** añade un conector por URL con `https://<tu-mcp>.onrender.com/mcp`. El cliente descubre el authorization server, se registra, abre la página de login y, tras autorizar, vuelve con el token. No se escribe ninguna clave en el cliente.
+
+**Claude Desktop con `mcp-remote` (OAuth):** la entrada del JSON no lleva cabecera ni secreto. Verifica los detalles en el README de `mcp-remote`.
+
+```json
+{
+  "mcpServers": {
+    "steyner-mcp": {
+      "command": "npx",
+      "args": ["mcp-remote@latest", "https://<tu-mcp>.onrender.com/mcp"]
+    }
+  }
+}
+```
+
+Tras editar el archivo, cierra Claude Desktop por completo (incluida la bandeja del sistema) y vuelve a abrirlo. `mcp-remote` guarda los tokens en una carpeta local sin cifrar (normalmente `~/.mcp-auth`).
+
+**Clave estática (solo transición):** con `MCP_ALLOW_API_KEY=true`, un cliente puede enviar `Authorization: Bearer <MCP_API_KEY>`. No hay usuario, así que las acciones las ejecuta la cuenta de servicio. En Claude Desktop se logra con `mcp-remote` y `--header "Authorization:${MCP_AUTH_HEADER}"` (valor con el espacio en `env`, por un bug de espacios en `args` en Windows).
+
+**ChatGPT:** pendiente de verificar. Su URL de callback debe estar permitida en el authorization server (`OAUTH_ALLOWED_REDIRECT_URIS`).
 
 ---
 
@@ -160,36 +249,73 @@ pnpm --package=@modelcontextprotocol/inspector dlx mcp-inspector
 npx -p @modelcontextprotocol/inspector mcp-inspector
 ```
 
-Configuración en la interfaz:
+Configuración en la interfaz: **Transport Type** Streamable HTTP, **URL** `http://localhost:3000/mcp` (o la pública) y, o bien el flujo OAuth, o bien el header `Authorization: Bearer <MCP_API_KEY>` si usas la clave estática.
 
-- **Transport Type:** Streamable HTTP
-- **URL:** `http://localhost:3000/mcp`
-- **Header:** `Authorization: Bearer <tu MCP_API_KEY>`
+> Con algunas versiones del Inspector, el registro dinámico puede fallar con `Dynamic Client Registration rejected (HTTP 404): Cannot POST /register`: el cliente intenta `/register` en el origen del MCP en lugar del `registration_endpoint` publicado. La causa no está confirmada (descubrimiento en el navegador/CORS o versión del Inspector). Antes de culpar al servidor, repite el flujo manual de abajo.
 
-Orden de pruebas sugerido:
+Orden de pruebas sugerido: `listar_logs` con `limite: 3`; `crear_log` con un título claramente de prueba (es el backend real); `actualizar_log` con el `_id` creado enviando **todos** los campos; el resource `logs://vigentes` y el prompt `registrar-log`.
 
-1. `listar_logs` con `limite: 3`.
-2. `crear_log` con un título claramente de prueba (es el backend real, se crea un dato real).
-3. `actualizar_log` con el `_id` creado, y luego con un id inexistente.
-4. Resource `logs://vigentes` y prompt `registrar-log`.
+### Descubrimiento (en el navegador)
 
-### curl (PowerShell)
+Ambas deben responder JSON:
 
-Crea un archivo `body.json`:
+- `https://<tu-mcp>.onrender.com/.well-known/oauth-protected-resource/mcp` (también existe sin `/mcp`)
+- `https://<tu-backend>.onrender.com/.well-known/oauth-authorization-server`
 
-```json
-{"jsonrpc":"2.0","id":1,"method":"tools/list"}
-```
+Sin token, `POST /mcp` debe responder **401** con un header `WWW-Authenticate: Bearer ... resource_metadata="..."`.
+
+### Flujo OAuth manual (PowerShell)
+
+Útil para distinguir si un fallo es del servidor o del cliente. Despierta antes el backend y el MCP si están en un plan que duerme. Usa `curl.exe`, no el alias `curl`.
+
+1. **Registrar un cliente:**
 
 ```powershell
-# Sin clave: debe responder 401
-curl.exe -i -X POST http://localhost:3000/mcp -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d "@body.json"
-
-# Con clave: debe listar las tools
-curl.exe -X POST http://localhost:3000/mcp -H "Authorization: Bearer TU_CLAVE" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d "@body.json"
+Set-Content reg.json '{"client_name":"Prueba manual","redirect_uris":["http://localhost:53682/callback"],"token_endpoint_auth_method":"none"}'
+curl.exe -i -X POST https://<tu-backend>/oauth/register -H "Content-Type: application/json" --data "@reg.json"
 ```
 
-> Usa `curl.exe` y no `curl`: en PowerShell `curl` es un alias de otro comando. El header `Accept` debe incluir `application/json` y `text/event-stream`.
+2. **Generar PKCE:**
+
+```powershell
+node -e "const c=require('crypto');const v=c.randomBytes(32).toString('base64url');console.log('verifier='+v);console.log('challenge='+c.createHash('sha256').update(v).digest('base64url'))"
+```
+
+3. **Abrir en el navegador** (sustituye `CLIENT_ID` y `CHALLENGE`). Tras iniciar sesión, el navegador va a `localhost` y muestra un error de conexión: es normal. El `code` está en la barra de direcciones.
+
+```
+https://<tu-backend>/oauth/authorize?response_type=code&client_id=CLIENT_ID&redirect_uri=http%3A%2F%2Flocalhost%3A53682%2Fcallback&code_challenge=CHALLENGE&code_challenge_method=S256&state=abc123&resource=https%3A%2F%2F<tu-mcp>%2Fmcp
+```
+
+4. **Canjear el código** (en menos de 60 s; es de un solo uso):
+
+```powershell
+curl.exe -X POST https://<tu-backend>/oauth/token -d "grant_type=authorization_code" -d "client_id=CLIENT_ID" -d "code=CODE" -d "redirect_uri=http://localhost:53682/callback" -d "code_verifier=VERIFIER"
+```
+
+5. **Llamar al MCP** con el `access_token` (`body.json` = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"listar_logs","arguments":{"limite":1}}}`):
+
+```powershell
+curl.exe -X POST https://<tu-mcp>/mcp -H "Authorization: Bearer ACCESS_TOKEN" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" --data "@body.json"
+```
+
+6. **Refrescar** (consume el refresh token y emite uno nuevo) y **revocar** (`/oauth/revoke` responde siempre `200` con cuerpo vacío; para comprobarlo, intenta refrescar de nuevo y debe dar `invalid_grant`).
+
+> No pegues en chats ni tickets un `code` vigente, ni `access_token` ni `refresh_token`. Borra el cliente de prueba al terminar.
+
+### Cómo comprobar que se usó el intercambio
+
+En los logs del **backend**, alrededor de la llamada, debe verse:
+
+```
+[entrada] ... POST /oauth/token  ua=steyner-mcp/1.0
+[oauth] intercambio concedido user=<id> actor=mcp-resource-server
+[entrada] ... POST /api/logs     ua=steyner-mcp/1.0
+```
+
+y **ningún** `POST /api/auth/login` del MCP. Si aparece ese login, el MCP usó la cuenta de servicio. Para ver un cambio real de `usuario` hay que autorizar con una cuenta distinta de la de siempre (debe estar en la lista blanca del backend): todas las pruebas hechas hasta ahora fueron con la misma persona.
+
+El refresh de un cliente se reconoce por `[oauth] tokens emitidos grant=refresh_token ...` en el backend (el log `[entrada]` no muestra el grant).
 
 ---
 
@@ -205,18 +331,31 @@ curl.exe -X POST http://localhost:3000/mcp -H "Authorization: Bearer TU_CLAVE" -
 | Build Command | `pnpm install --frozen-lockfile --prod=false && pnpm build` |
 | Start Command | `pnpm start:prod` |
 
-4. En **Environment** añade las variables: `BACKEND_URL`, `BACKEND_LOGIN_PATH`, `BACKEND_USER_EMAIL`, `BACKEND_USER_PASSWORD` y `MCP_API_KEY`. No hace falta definir `PORT`: Render lo inyecta y `main.ts` ya lo lee.
+4. En **Environment** añade las variables de la tabla de [Configuración](#configuración). No hace falta definir `PORT`.
 5. Fija la versión de Node, con la variable `NODE_VERSION` o con un campo `engines` en `package.json`:
 
 ```json
 "engines": { "node": ">=20.19.0" }
 ```
 
-> Verifica en la documentación de Render los detalles que cambian con el tiempo: cómo fija la versión de Node, cómo detecta pnpm (puede requerir el campo `packageManager` en `package.json`) y el comportamiento de los planes gratuitos (el servicio puede suspenderse tras un periodo de inactividad, lo que provoca arranques lentos).
+6. **Orden de despliegue:** primero el backend (con el authorization server y el secreto de intercambio activos) y después el MCP. Antes de probar, abre el backend en el navegador para que esté despierto.
+
+> Verifica en la documentación de Render los detalles que cambian con el tiempo: cómo fija la versión de Node, cómo detecta pnpm (puede requerir el campo `packageManager` en `package.json`) y el comportamiento de los planes gratuitos (los servicios se suspenden tras un periodo de inactividad y el arranque tarda).
 
 Con la URL pública de Render, el endpoint del MCP será `https://<tu-servicio>.onrender.com/mcp`.
 
-> **Seguridad:** mientras la protección sea una API key estática, no compartas la URL ni la clave. Quien las tenga puede leer y escribir logs con las credenciales de la cuenta de servicio del MCP.
+---
+
+## Seguridad
+
+- **El MCP valida la audiencia:** un token emitido para otro recurso se rechaza (`aud` ≠ `MCP_RESOURCE_URL`).
+- **No reenvía el token del usuario al backend** (*token passthrough*, prohibido por la especificación de MCP): lo cambia por otro destinado al backend, de 5 minutos y limitado a `/api/logs`. Un token de usuario robado, por sí solo, no sirve para pedir tokens del backend: el intercambio exige además `OAUTH_EXCHANGE_CLIENT_SECRET`.
+- **El secreto de intercambio es simétrico:** está en el backend y en el MCP. Trátalo como una contraseña: no lo subas a Git ni lo pegues en chats. Para rotarlo, cámbialo en ambos servicios a la vez.
+- **Las claves públicas (`OAUTH_JWKS_JSON`) no son secretas;** la clave privada de firma solo vive en el backend.
+- **El SDK de MCP también lee `req.auth`** y lo expone a los handlers como `authInfo`, token incluido, dentro del proceso. Ninguna tool lo usa: no lo imprimas en logs.
+- **Quién puede usar el MCP** lo decide el backend (contraseña + lista blanca de correos autorizados), no este servicio.
+- Los *access tokens* no son revocables (duran 30 minutos por defecto); lo mitiga que el intercambio revalida a la persona (activa y en la lista blanca) cada vez, es decir, cada 5 minutos.
+- Evita registrar secretos en los logs: un aviso de arranque de una dependencia puede imprimir la cadena de conexión de la base de datos con su contraseña. Revisa los logs de arranque de cada servicio.
 
 ---
 
@@ -224,18 +363,26 @@ Con la URL pública de Render, el endpoint del MCP será `https://<tu-servicio>.
 
 ### Fase 1: servidor MCP base
 
-1. Planteamiento de la arquitectura: el MCP será un *resource server* de OAuth 2.1; los tokens los emitirá un authorization server aparte.
-2. Instalación de dependencias: NestJS 12, SDK de MCP, `zod` y `jose`.
-3. Configuración de TypeScript en modo ESM con decoradores experimentales.
-4. Servidor MCP con transporte Streamable HTTP en modo stateless (un `McpServer` y un transport por petición).
-5. Verificación con MCP Inspector.
+1. Arquitectura: el MCP es un *resource server* de OAuth 2.1; los tokens los emite un authorization server aparte.
+2. NestJS 12, SDK de MCP, `zod` y `jose`; TypeScript en modo ESM con decoradores experimentales.
+3. Transporte Streamable HTTP en modo stateless (un `McpServer` y un transport por petición).
 
 ### Fase 1.5: conexión al backend
 
-1. `BackendClient`: login con cuenta de servicio, caché del JWT en memoria, renovación preventiva, re-login en 401 y timeouts.
-2. Tools de logs con esquemas Zod y descripciones orientadas al modelo.
-3. Mapeo de errores del backend a resultados `isError: true` con mensajes claros.
-4. `ApiKeyGuard` temporal para no dejar el endpoint abierto.
+1. `BackendClient`: login con cuenta de servicio, caché del JWT, renovación preventiva, re-login en 401, timeouts y log de diagnóstico de fallos.
+2. Tools de logs con esquemas Zod y descripciones orientadas al modelo; errores del backend mapeados a resultados `isError: true`.
+
+### Fase 2: protección OAuth 2.1
+
+1. `OAuthGuard`: valida ES256 con JWKS local, `iss`, `aud`, `exp` y scope; responde `401`/`403` con `WWW-Authenticate`.
+2. `/.well-known/oauth-protected-resource` (RFC 9728).
+3. El authorization server se construyó en el backend (en lugar de Keycloak): registro dinámico, PKCE, rotación de refresh tokens, lista blanca de usuarios.
+
+### Fase 3: identidad del usuario
+
+1. Intercambio de tokens (RFC 8693) con caché por token de usuario.
+2. `BackendClient.forRequest(auth)` elige usuario o cuenta de servicio; si el intercambio está configurado y falla, devuelve error.
+3. Errores de validación del backend (`{ errors: [...] }`) mostrados al modelo, y `actualizar_log` alineado con los campos obligatorios.
 
 ---
 
@@ -244,20 +391,27 @@ Con la URL pública de Render, el endpoint del MCP será `https://<tu-servicio>.
 | Problema | Causa | Solución |
 |---|---|---|
 | Error de decoradores en el editor | El archivo no pertenecía a ningún tsconfig (`TS18003`: no había archivos en `src/`) | Poner todo el código dentro de `src/` |
-| `TS1479` al importar `@nestjs/common` | NestJS 12 publica todos sus paquetes como ESM y el proyecto compilaba a CommonJS | `"type": "module"` y `module`/`moduleResolution: "nodenext"` |
+| `TS1479` al importar `@nestjs/common` | NestJS 12 publica sus paquetes como ESM y el proyecto compilaba a CommonJS | `"type": "module"` y `module`/`moduleResolution: "nodenext"` |
 | `TS2307` en imports relativos | En ESM los imports relativos exigen extensión | Escribir `./archivo.js` aunque el archivo sea `.ts` |
 | `pnpm start:dev` no existía | Faltaban los scripts en `package.json` | Añadir `build`, `start`, `start:dev` y `start:prod` |
 | El CLI de Nest no funcionaba | TypeScript 7.0 no expone la API programática que necesita el CLI | Usar `typescript@^6` hasta que la 7.1 la reincorpore |
 | `could not determine executable to run` | El Inspector tiene dos binarios | Indicar `mcp-inspector` explícitamente |
-| `fetch failed` con `ssl/tls alert handshake failure` | Fallo de TLS entre el MCP y el backend (no es del código) | Probar el dominio en navegador, curl y Node; revisar la versión de Node y la configuración del dominio |
+| `Cannot find module dist/main.js` en Render | El Build Command solo instalaba dependencias | `pnpm install --frozen-lockfile --prod=false && pnpm build` |
+| `fetch failed` con `ssl/tls alert handshake failure` o `429` en el login | El backend estaba **dormido** (plan gratuito): el borde de Render rechaza las peticiones de otro servicio de Render sin despertarlo | Mantener el backend despierto (plan sin suspensión o un monitor externo); un navegador o tu PC sí lo despiertan |
+| `TS2345` en `transport.handleRequest` | `req.auth` choca con el tipo `AuthInfo` del SDK (`token` y `clientId` obligatorios) | `AuthContext` compatible; el id del usuario va en `extra.sub` |
+| `400 Bad Request` sin detalle al actualizar | La ruta valida los campos obligatorios y responde `{ errors: [...] }`, que el cliente no mostraba | Enviar todos los campos y mostrar `errors[].msg` |
+| `El intercambio de tokens no está habilitado` | Falta `OAUTH_EXCHANGE_CLIENT_SECRET` en el **backend** | Definirla con el mismo valor que en el MCP y redesplegar |
+| El MCP seguía usando la cuenta de servicio | Faltaban las variables de intercambio en el **MCP**, y con ellas ausentes vuelve al respaldo sin avisar | Definir `OAUTH_EXCHANGE_CLIENT_SECRET` (y `ID`/`AUDIENCE` si difieren) |
 
 ### Buenas prácticas
 
 - El compilador manda, no el editor: ante un error raro, `pnpm exec tsc --noEmit`.
-- No ejecutar la app con `tsx`: no emite los metadatos de decoradores que Nest necesita para la inyección de dependencias. Usar `nest start`.
+- No ejecutar la app con `tsx`: no emite los metadatos de decoradores que Nest necesita. Usar `nest start`.
 - En PowerShell usar `curl.exe`.
 - Verificar la compatibilidad de versiones (Nest, TypeScript, SDK de MCP) antes de actualizar: cambian con rapidez.
 - No usar `NODE_TLS_REJECT_UNAUTHORIZED=0` para "arreglar" errores de TLS.
+- Ante un fallo de red intermitente, poner un log en el **primer middleware** del backend para saber si la petición llega o la rechaza la capa de red.
+- Que un flujo OAuth funcione a mano no garantiza que cada cliente lo use bien (refresh, descubrimiento): probar con el cliente real.
 - Evitar rutas de proyecto con tildes o espacios si aparecen errores inexplicables.
 
 ---
@@ -266,23 +420,35 @@ Con la URL pública de Render, el endpoint del MCP será `https://<tu-servicio>.
 
 | Síntoma | Qué revisar |
 |---|---|
-| `401` del MCP | La cabecera `Authorization: Bearer <MCP_API_KEY>` y que la variable esté definida en el servidor |
-| `El MCP no pudo autenticarse en el backend` | `BACKEND_USER_EMAIL`, `BACKEND_USER_PASSWORD` y que el usuario esté activo (`estado: true`) |
-| `fetch failed` / error TLS | Que `BACKEND_URL` abra desde el navegador, la versión de Node (usar LTS) y el certificado del dominio |
+| `401` con `WWW-Authenticate: ... error="invalid_token"` | `OAUTH_ISSUER` (debe coincidir con el `iss`), `MCP_RESOURCE_URL` (el `aud`, idéntico al del backend, sin barra de más) y `OAUTH_JWKS_JSON` (la clave que firmó el token) |
+| `403` `insufficient_scope` | El token no trae el scope `mcp` |
+| El servicio no arranca: `Falta la variable de entorno ...` | Las variables obligatorias de la tabla de configuración |
+| `El intercambio de tokens no está habilitado` | Falta `OAUTH_EXCHANGE_CLIENT_SECRET` en el backend |
+| `El backend rechazó las credenciales del MCP para el intercambio` | `OAUTH_EXCHANGE_CLIENT_ID` y `OAUTH_EXCHANGE_CLIENT_SECRET` deben ser idénticos en backend y MCP |
+| Error de audiencia o scope en el intercambio | `OAUTH_BACKEND_AUDIENCE` idéntica en ambos |
+| `Tu sesión ya no es válida o la cuenta ya no está autorizada` | El usuario se desactivó o salió de la lista blanca, o el token caducó: volver a conectar |
+| Se ve un `POST /api/auth/login` del MCP en el backend | El MCP usó la cuenta de servicio: falta el secreto de intercambio en el MCP, o el cliente entró con la clave estática |
+| `400 Bad Request` al actualizar | Faltan campos obligatorios; el mensaje ahora indica cuáles |
+| `429 Too Many Requests` en el login o en el intercambio | El backend está dormido: abrirlo en el navegador y reintentar |
 | `El backend no respondió a tiempo` | Estado del backend; el timeout es de 15 s |
-| `Falta la variable de entorno ...` | El `.env` en local, o las variables del servicio en Render |
+| Inspector: `Cannot POST /register` (404) | Ver la nota del [Inspector](#mcp-inspector) |
+| `fetch failed` / error TLS | Que `BACKEND_URL` abra desde el navegador, la versión de Node (usar LTS) y el certificado del dominio |
 
 ---
 
 ## Hoja de ruta
 
-- [ ] Desplegar en Render y probar con un cliente real.
-- [ ] Implementar OAuth 2.1 según la especificación de autorización de MCP:
-  - Endpoint `/.well-known/oauth-protected-resource` (RFC 9728).
-  - Guard con `jose` que valida firma, `iss`, `exp` y `aud`, y responde `401` con `WWW-Authenticate`.
-  - Authorization server (candidato: Keycloak). Antes de decidir, verificar su soporte de Client ID Metadata Documents (preferido por la especificación actual), registro dinámico de clientes (DCR, marcado como obsoleto pero aún usado) y control del claim `aud`.
-- [ ] Pasar de cuenta de servicio a identidad por usuario.
-- [ ] Mejorar los errores del backend (400 y 404 reales en lugar de 500 genéricos).
+- [x] Desplegar en Render y probar con un cliente real.
+- [x] Proteger el MCP con OAuth 2.1 (resource server, metadatos, guard con `aud`, `401` con `WWW-Authenticate`).
+- [x] Authorization server propio en el backend (en lugar de Keycloak).
+- [x] Identidad por usuario mediante intercambio de tokens.
+- [ ] Probar el intercambio con una **segunda cuenta** de la lista blanca (verifica que el `usuario` del log cambie).
+- [ ] Migrar o eliminar el conector que entra con clave estática; después borrar `BACKEND_USER_EMAIL`, `BACKEND_USER_PASSWORD`, `MCP_ALLOW_API_KEY` y `MCP_API_KEY`.
+- [ ] Verificar el flujo con ChatGPT y con otras versiones de los clientes (refresh y registro).
+- [ ] Resolver el backend dormido (plan sin suspensión o monitor externo con una ruta `/health`).
+- [ ] Añadir `GET /api/logs/:id` en el backend para poder actualizar de forma parcial sin que el modelo reenvíe todos los campos.
+- [ ] Mejorar los errores del backend (400 y 404 reales en lugar de 500 genéricos) y decidir si `GET /api/logs` debe seguir siendo público.
+- [ ] Opcional: restringir el registro de clientes al loopback desactivable (`OAUTH_ALLOW_LOOPBACK=false`) si solo deben conectarse Claude y ChatGPT.
 
 ---
 
@@ -290,4 +456,7 @@ Con la URL pública de Render, el endpoint del MCP será `https://<tu-servicio>.
 
 - [Especificación de autorización de MCP](https://modelcontextprotocol.io/specification/latest/basic/authorization)
 - [SDK de MCP para TypeScript](https://github.com/modelcontextprotocol/typescript-sdk)
+- [RFC 9728: Protected Resource Metadata](https://www.rfc-editor.org/rfc/rfc9728)
+- [RFC 8693: Token Exchange](https://www.rfc-editor.org/rfc/rfc8693)
+- [RFC 8252: OAuth para aplicaciones nativas](https://www.rfc-editor.org/rfc/rfc8252)
 - [NestJS](https://nestjs.com)

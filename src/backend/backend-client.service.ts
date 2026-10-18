@@ -165,7 +165,7 @@ export class BackendClient implements BackendApi {
       `${where} falló: ${res.status} ${res.statusText} path=${new URL(url).pathname} ` +
         `retry-after=${h('retry-after')} server=${h('server')} cf-ray=${h('cf-ray')} ` +
         `ratelimit-remaining=${h('ratelimit-remaining') ?? h('x-ratelimit-remaining')} ` +
-        `body=${JSON.stringify(data)?.slice(0, 200)}`,
+        `body=${JSON.stringify(data)?.slice(0, 600)}`,
     );
   }
 
@@ -187,8 +187,13 @@ export class BackendClient implements BackendApi {
     }
   }
 
-  // Tu backend responde a veces con "msg" y a veces con "msj"
+  // Tu backend responde a veces con "msg", a veces con "msj" y, en los validadores de rutas
+  // (express-validator), con { errors: [{ msg, param, location }] }.
   private extractMessage(data: any, fallback: string): string {
+    if (Array.isArray(data?.errors)) {
+      const msgs = [...new Set<string>(data.errors.map((e: any) => e?.msg).filter(Boolean))];
+      if (msgs.length > 0) return msgs.join('; ');
+    }
     return data?.msg ?? data?.msj ?? fallback;
   }
 }
