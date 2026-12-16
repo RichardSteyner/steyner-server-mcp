@@ -51,7 +51,7 @@ Este repositorio implementa un **MCP Server** que actúa como intermediario entr
 
 ### Diagrama de arquitectura
 
-![Arquitectura y flujo de steyner-server-mcp](docs/arquitectura-mcp-oauth.webp)
+![Arquitectura y flujo de steyner-server-mcp](<Arquitectura segura MCP y flujo OAuth.png>)
 
 ### Flujo de una solicitud
 
