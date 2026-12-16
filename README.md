@@ -47,41 +47,67 @@ El MCP actúa como puente entre el modelo y el backend de logs.
 
 ## Arquitectura
 
-```
-Cliente MCP (Claude / ChatGPT / Inspector / mcp-remote)
-   │  1) Descubre y obtiene token (OAuth 2.1 + PKCE)
-   │     ──► Authorization server (en el BACKEND: /oauth/* y /.well-known/*)
-   │  2) POST /mcp   Authorization: Bearer <access token del usuario>
-   ▼
-steyner-mcp (NestJS)  ── resource server ──
-   │  OAuthGuard: firma ES256 (JWKS local), iss, aud, exp y scope "mcp"
-   │  McpService → tools
-   │  BackendClient.forRequest(auth)
-   │     ├─ con usuario + secreto de intercambio:
-   │     │    TokenExchangeService → POST /oauth/token (RFC 8693)
-   │     │    → token para el backend (5 min, solo /api/logs, con la identidad del usuario)
-   │     └─ sin usuario o sin secreto: cuenta de servicio (login + token de 4 h)
-   │  header x-token
-   ▼
-Backend de logs (Express + MongoDB)
-```
+Este repositorio implementa un **MCP Server** que actúa como intermediario entre los clientes de IA y el backend de logs. No realiza el inicio de sesión del usuario ni emite el token inicial. Su responsabilidad es recibir las solicitudes MCP, validar el token presentado por el cliente y coordinar de forma segura las operaciones contra el backend.
 
-Tres piezas, tres responsabilidades:
+### Diagrama de arquitectura
 
-| Pieza | Dónde vive | Qué hace |
-|---|---|---|
-| **Resource server** | Este repositorio | Valida tokens, expone las tools y publica `/.well-known/oauth-protected-resource` |
-| **Authorization server** | El backend (otro repositorio) | Registro de clientes, login y consentimiento, emisión de tokens, refresh e intercambio |
-| **Backend de logs** | El backend | Acepta los tokens intercambiados solo en `/api/logs` |
+![Arquitectura y flujo de steyner-server-mcp](<Arquitectura segura MCP y flujo OAuth.png>)
 
-### Con qué identidad se llama al backend
+### Flujo de una solicitud
 
-| Situación | Identidad |
+#### 1. Autenticación del usuario
+
+1. El cliente MCP (por ejemplo, Claude, ChatGPT o MCP Inspector) inicia el flujo **OAuth 2.1 Authorization Code + PKCE**.
+2. El usuario es redirigido al **Authorization Server**, que pertenece al proyecto externo de autenticación.
+3. El Authorization Server autentica al usuario y, tras la autorización correspondiente, emite un **Access Token (JWT)**.
+4. El cliente recibe el token y lo utiliza en las solicitudes dirigidas al MCP mediante el encabezado `Authorization: Bearer <access_token>`.
+
+#### 2. Validación y procesamiento en el MCP
+
+5. El cliente envía la solicitud a `POST /mcp`.
+6. El `OAuthGuard` valida el JWT antes de permitir que la solicitud continúe:
+   - Verifica la firma **ES256** utilizando la clave pública correspondiente, obtenida desde JWKS.
+   - Comprueba los claims `iss` (issuer), `aud` (audience) y `exp` (expiration).
+   - Verifica que el token incluya el scope requerido: `mcp`.
+7. Si la validación es correcta, el guard establece el contexto de autenticación de la solicitud (`req.auth`). El controller procesa el mensaje MCP y las herramientas registradas ejecutan la operación solicitada.
+
+#### 3. Acceso al Backend API
+
+8. `BackendClient` prepara la llamada al backend:
+   - **Con Token Exchange configurado:** el MCP solicita al Authorization Server un token destinado al Backend API, utilizando el mecanismo **OAuth 2.0 Token Exchange (RFC 8693)**. Esto permite delegar la identidad del usuario que inició la solicitud.
+   - **Sin Token Exchange:** el MCP utiliza las credenciales de la cuenta de servicio configurada para acceder al backend.
+9. El Backend API recibe la solicitud autenticada, procesa la operación sobre los logs y consulta o actualiza MongoDB.
+10. El resultado vuelve al MCP, que responde al cliente utilizando el protocolo MCP.
+
+### ¿Qué papel cumplen las claves y JWKS?
+
+El Authorization Server firma el JWT con una **clave privada**. Este repositorio no necesita esa clave privada: utiliza la **clave pública** correspondiente para comprobar que la firma del token es válida.
+
+- **Private Key:** permanece bajo el control del Authorization Server y se utiliza para firmar los JWT.
+- **Public Key:** se utiliza en el MCP para verificar las firmas; no permite firmar nuevos tokens.
+- **JWKS (JSON Web Key Set):** endpoint/documento publicado por el Authorization Server que permite al MCP obtener las claves públicas.
+- **OAuthGuard:** utiliza esas claves para verificar la firma y, además, valida los claims y el scope del token.
+
+La configuración del MCP permite proporcionar las claves mediante `OAUTH_JWKS_JSON` o indicar una URL remota con `OAUTH_JWKS_URI`.
+
+### Componentes principales de este repositorio
+
+| Componente | Responsabilidad |
 |---|---|
-| Usuario OAuth y `OAUTH_EXCHANGE_CLIENT_SECRET` definido | **El usuario** |
-| Usuario OAuth y sin secreto de intercambio | Cuenta de servicio |
-| Intercambio configurado pero falla | **Error** (no cae a la cuenta de servicio, para no atribuir acciones a otra persona) |
-| Entrada con clave estática (`MCP_ALLOW_API_KEY=true`) | Cuenta de servicio |
+| `OAuthGuard` | Valida el JWT, su firma, sus claims y el scope requerido antes de permitir el acceso a `/mcp`. |
+| `OauthMetadataController` | Publica los metadatos del Protected Resource (RFC 9728) para el descubrimiento OAuth. |
+| `McpController` | Recibe las solicitudes HTTP MCP y gestiona el transporte stateless. |
+| `McpService` | Registra y expone Tools, Resources y Prompts. |
+| `logs.tools.ts` | Implementa las herramientas para listar, crear y actualizar logs. |
+| `TokenExchangeService` | Solicita y administra tokens destinados al Backend API cuando Token Exchange está configurado. |
+| `BackendClient` | Centraliza las llamadas al backend y selecciona el mecanismo de autenticación correspondiente. |
+
+### OAuth 2.1 y Token Exchange: no son el mismo paso
+
+- **OAuth 2.1:** ocurre entre el cliente MCP y el Authorization Server. Permite que el usuario se autentique y que el cliente obtenga un token cuyo destinatario es el MCP.
+- **Token Exchange (RFC 8693):** ocurre cuando el MCP necesita acceder al Backend API en nombre del usuario. El MCP presenta el token recibido y obtiene otro token destinado al backend.
+
+Por tanto, el MCP **no autentica al usuario con su contraseña ni emite el token inicial**. Valida el token recibido, expone las capacidades MCP y coordina el acceso al backend, delegando la identidad cuando Token Exchange está habilitado.
 
 ### Estructura del proyecto
 
